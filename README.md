@@ -69,4 +69,4 @@ CI builds every pull request into `main` on Linux, Windows and macOS. Pushes to 
 
 ## License
 
-[MIT](LICENSE). RIMAPI itself is GPL-3.0 and is only downloaded at build time, never redistributed here.
+[MIT](LICENSE), Copyright (c) 2026 Aleksei Nikitin, Roman Golovin. RIMAPI itself is GPL-3.0 and is only downloaded at build time, never redistributed here.

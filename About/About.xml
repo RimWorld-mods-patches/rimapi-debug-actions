@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ModMetaData>
   <name>RIMAPI Debug Actions</name>
-  <author>Roman Gr</author>
+  <author>Aleksei Nikitin, Roman Golovin</author>
   <packageId>romangr.rimapi.debugactions</packageId>
   <modVersion>0.3.1</modVersion>
   <description>Exposes registered RimWorld debug actions and game saving through RIMAPI for development and test automation.</description>
