@@ -6,8 +6,8 @@ it creates the isolated profile under .runtime/, writes its ModsConfig.xml from
 baseline_mods, downloads GitHub-release test mods into .runtime/mods and links
 missing mods into the game's Mods folder. When everything else is ready and the
 baseline save is missing, it then launches the disposable profile with
--quicktest, saves the new colony under the configured name through the RIMAPI
-Debug Actions save endpoint, and stops that game. It never edits the normal game
+-quicktest, saves the new colony under the configured name through RIMAPI's
+save route, and stops that game. It never edits the normal game
 profile and never deletes or replaces a real directory.
 """
 
@@ -21,7 +21,6 @@ import subprocess
 import sys
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
@@ -34,9 +33,17 @@ WORKSHOP_APP_ID = "294100"
 WORKSHOP_URL = "https://steamcommunity.com/sharedfiles/filedetails/?id="
 LINK_PREFIX = "dev-"
 EXECUTABLE = "Contents/MacOS/RimWorld by Ludeon Studios"
-SAVE_ROUTE = "/api/v1/debug-actions/save?name="
+# RIMAPI 2.0: with wait_for_write it answers once the file is written, waiting up to 120 s for the save to run.
+SAVE_ROUTE = "/api/v1/game/save"
+SAVE_TIMEOUT = 300
 PREFS = """<?xml version="1.0" encoding="utf-8"?>
 <PrefsData>
+  <volumeMaster>0</volumeMaster>
+  <volumeGame>0</volumeGame>
+  <volumeMusic>0</volumeMusic>
+  <volumeAmbient>0</volumeAmbient>
+  <volumeUI>0</volumeUI>
+  <fullscreen>False</fullscreen>
   <runInBackground>True</runInBackground>
   <pauseOnLoad>True</pauseOnLoad>
   <pauseOnError>False</pauseOnError>
@@ -44,6 +51,15 @@ PREFS = """<?xml version="1.0" encoding="utf-8"?>
   <devMode>True</devMode>
 </PrefsData>
 """
+PROFILE_PREFS = {
+    "volumeMaster": "0",
+    "volumeGame": "0",
+    "volumeMusic": "0",
+    "volumeAmbient": "0",
+    "volumeUI": "0",
+    "fullscreen": "False",
+    "devMode": "True",
+}
 
 
 class Report:
@@ -120,6 +136,29 @@ def active_mods(path):
         return [li.text.strip().lower() for li in ET.parse(path).getroot().find("activeMods") if li.text]
     except (OSError, ET.ParseError, TypeError):
         return None
+
+
+def configured_prefs(path):
+    """Return profile prefs with all audio buses muted and fullscreen disabled."""
+    if path.exists():
+        root = ET.parse(path).getroot()
+    else:
+        root = ET.fromstring(PREFS)
+    for name, value in PROFILE_PREFS.items():
+        setting = root.find(name)
+        if setting is None:
+            setting = ET.SubElement(root, name)
+        setting.text = value
+    ET.indent(root, space="  ")
+    return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
+
+
+def prefs_match(path):
+    try:
+        root = ET.parse(path).getroot()
+        return all(root.findtext(name) == value for name, value in PROFILE_PREFS.items())
+    except (OSError, ET.ParseError):
+        return False
 
 
 def fetch_release(repo, tag, dest):
@@ -251,14 +290,14 @@ def plan(root, values, config):
             config_file.write_text(mods_config(version, baseline), encoding="utf-8")
         actions.append(write_mods)
     prefs = profile / "Config/Prefs.xml"
-    if prefs.exists():
-        report.add("ok", "profile prefs", "Prefs.xml present")
+    if prefs_match(prefs):
+        report.add("ok", "profile prefs", "windowed, muted, and developer mode configured")
     else:
-        report.add("todo", "profile prefs", "write Prefs.xml with dev mode on")
+        report.add("todo", "profile prefs", "set windowed, mute audio, and enable dev mode")
 
         def write_prefs():
             prefs.parent.mkdir(parents=True, exist_ok=True)
-            prefs.write_text(PREFS, encoding="utf-8")
+            prefs.write_text(configured_prefs(prefs), encoding="utf-8")
         actions.append(write_prefs)
     for folder in (profile / "Saves", Path(values["RW_LOG_FILE"]).parent):
         if not folder.is_dir():
@@ -279,12 +318,34 @@ def running(profile):
             if "RimWorld by Ludeon Studios" in line and marker in line]
 
 
-def api(base, path, post=False, timeout=10):
-    request = urllib.request.Request(base + path, data=b"{}" if post else None, method="POST" if post else "GET",
+def api(base, path, post=False, timeout=10, body=None):
+    """RIMAPI's JSON answer. An error status still carries RIMAPI's answer, so it is returned, not raised."""
+    data = json.dumps(body if body is not None else {}).encode() if post else None
+    request = urllib.request.Request(base + path, data=data, method="POST" if post else "GET",
                                      headers={"Content-Type": "application/json"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=timeout) as response:
-        return json.load(response)
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        try:
+            answer = json.load(error)
+        except ValueError:
+            raise error from None
+        if isinstance(answer, dict):
+            answer.setdefault("status", error.code)
+        return answer
+
+
+def api_error(answer):
+    """RIMAPI's reason for a failed request: its status, error code and messages."""
+    if not isinstance(answer, dict):
+        return str(answer)
+    errors = answer.get("errors")
+    reason = "; ".join(str(e) for e in errors if e) if isinstance(errors, list) else ""
+    head = " ".join(str(part) for part in ("HTTP " + str(answer["status"]) if "status" in answer else None,
+                                          answer.get("error_code")) if part)
+    return (head + ": " if head else "") + (reason or json.dumps(answer))
 
 
 def api_up(base):
@@ -344,13 +405,14 @@ def create_baseline(values, timeout, log=print):
             if time.monotonic() > deadline:
                 raise ValueError("No colony loaded within " + str(timeout) + " s; see " + str(log_file))
             time.sleep(5)
-        result = api(base, SAVE_ROUTE + urllib.parse.quote(save.stem), post=True, timeout=300)
-        if not result.get("success"):
-            raise ValueError("Saving failed: " + str(result.get("error", result)) +
-                             " (the save endpoint needs RIMAPI Debug Actions 0.1.2 or later)")
-        if not save.is_file() or not same_place(result.get("path", ""), save):
-            raise ValueError("The game reported " + str(result.get("path")) + " but " + str(save) + " was not written")
-        log("Saved " + save.name + " (" + str(save.stat().st_size) + " bytes) at tick " + str(result.get("tick")))
+        result = api(base, SAVE_ROUTE, post=True, timeout=SAVE_TIMEOUT,
+                     body={"file_name": save.stem, "wait_for_write": True})
+        if not isinstance(result, dict) or result.get("success") is not True:
+            raise ValueError("Saving failed: " + api_error(result))
+        saved = result.get("data") if isinstance(result.get("data"), dict) else {}
+        if not save.is_file() or not same_place(saved.get("path", ""), save):
+            raise ValueError("The game reported " + str(saved.get("path")) + " but " + str(save) + " was not written")
+        log("Saved " + save.name + " (" + str(save.stat().st_size) + " bytes) at tick " + str(saved.get("tick")))
     finally:
         stop(process)
 
